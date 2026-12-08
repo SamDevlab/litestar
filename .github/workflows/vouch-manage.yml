@@ -1,0 +1,451 @@
+# Adds, updates, removes, or blocks contributor vouch entries.
+# Triggered via maintainer comments (!vouch, !unvouch, !denounce) on issues,
+# PRs, or discussions, or via workflow_dispatch (Actions UI / gh CLI).
+# Temporary workflow intended for removal once GitHub adds built-in PR access
+# for vetted external contributors without granting write access.
+name: "Vouch - Manage"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to perform"
+        required: true
+        default: "vouch"
+        type: choice
+        options:
+          - vouch
+          - unvouch
+          - denounce
+      user:
+        description: "GitHub username (without @)"
+        required: true
+        type: string
+      duration:
+        description: "Expiry length or date (e.g. 12h, 3d, 2w, 30, or YYYY-MM-DD; empty = default)"
+        required: false
+        default: ""
+        type: string
+      permanent:
+        description: "No expiry date"
+        required: false
+        default: false
+        type: boolean
+      keep_after_merge:
+        description: "Keep active after a PR merges (omit once)"
+        required: false
+        default: false
+        type: boolean
+      org_wide:
+        description: "Allow across all opted-in org repos (omit repo: limit)"
+        required: false
+        default: false
+        type: boolean
+      issue:
+        description: "Optional issue number to tie this vouch to"
+        required: false
+        default: ""
+        type: string
+      pr:
+        description: "Optional closed PR number to reopen after vouching"
+        required: false
+        default: ""
+        type: string
+      reason:
+        description: "Optional short note or block reason"
+        required: false
+        default: ""
+        type: string
+      actor:
+        description: "Optional caller attribution (defaults to github:<actor>)"
+        required: false
+        default: ""
+        type: string
+  issue_comment:
+    types:
+      - created
+  discussion_comment:
+    types:
+      - created
+
+concurrency:
+  group: vouch-manage
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  discussions: write
+
+jobs:
+  manage:
+    name: Manage vouch entry
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.comment.body, '!vouch') ||
+      startsWith(github.event.comment.body, '!unvouch') ||
+      startsWith(github.event.comment.body, '!denounce')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out vouch helper from default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/vouch
+          sparse-checkout-cone-mode: false
+
+      - name: Parse command and verify maintainer role
+        id: prepare
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VOUCH_REPO: ${{ vars.VOUCH_REPO }}
+          VOUCH_FILE: ${{ vars.VOUCH_FILE }}
+          VOUCH_DEFAULT_DAYS: ${{ vars.VOUCH_DEFAULT_DAYS }}
+          VOUCH_MAX_DAYS: ${{ vars.VOUCH_MAX_DAYS }}
+          VOUCH_USE_PR: ${{ vars.VOUCH_USE_PR }}
+        with:
+          script: |
+            const td = require("./.github/workflows/vouch/trustdown.js");
+            const allowedRoles = new Set(["admin", "maintain", "write", "triage"]);
+
+            let parsed;
+            let actorLabel;
+            let reopenPr = "";
+
+            if (context.eventName === "workflow_dispatch") {
+              const inputs = context.payload.inputs || {};
+              const issueRaw = String(inputs.issue || "").trim().replace(/^#/, "");
+              const prRaw = String(inputs.pr || "").trim().replace(/^#/, "");
+              if (issueRaw && !/^\d+$/.test(issueRaw)) {
+                throw new Error(`Invalid issue number: ${JSON.stringify(inputs.issue)}`);
+              }
+              if (prRaw && !/^\d+$/.test(prRaw)) {
+                throw new Error(`Invalid PR number: ${JSON.stringify(inputs.pr)}`);
+              }
+              parsed = {
+                action: String(inputs.action || "").trim().toLowerCase(),
+                user: String(inputs.user || "").trim(),
+                duration: String(inputs.duration || "").trim(),
+                issue: issueRaw ? Number(issueRaw) : null,
+                permanent: inputs.permanent === true || inputs.permanent === "true",
+                keepAfterMerge: inputs.keep_after_merge === true || inputs.keep_after_merge === "true",
+                orgWide: inputs.org_wide === true || inputs.org_wide === "true",
+                reason: td.sanitizeReason(inputs.reason || ""),
+              };
+              const customActor = td.sanitizeReason(inputs.actor || "", 64).replace(/\s+/g, "_");
+              actorLabel = customActor || `github:${context.actor}`;
+              reopenPr = prRaw;
+            } else {
+              const comment = context.payload.comment;
+              const commenter = comment.user.login;
+              parsed = td.parseCommandComment(comment.body);
+              if (!parsed) {
+                core.info("Comment did not match a valid vouch command.");
+                core.setOutput("should_run", "false");
+                return;
+              }
+
+              let authorized = false;
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username: commenter,
+                });
+                authorized =
+                  allowedRoles.has(String(data.role_name || "").toLowerCase()) ||
+                  data.permission === "admin" ||
+                  data.permission === "write";
+              } catch (err) {
+                if (err.status !== 404) {
+                  throw err;
+                }
+              }
+
+              if (!authorized) {
+                core.info(`${commenter} does not have maintainer/triage role; exiting without minting a token.`);
+                core.setOutput("should_run", "false");
+                return;
+              }
+
+              if (context.eventName === "issue_comment") {
+                const issue = context.payload.issue;
+                if (!parsed.user) {
+                  parsed.user = issue.user.login;
+                }
+                if (parsed.action === "vouch" && issue.pull_request && issue.state === "closed") {
+                  reopenPr = String(issue.number);
+                }
+              } else if (context.eventName === "discussion_comment") {
+                if (!parsed.user) {
+                  parsed.user = context.payload.discussion.user.login;
+                }
+              }
+              actorLabel = `github:${commenter}`;
+            }
+
+            if (!["vouch", "unvouch", "denounce"].includes(parsed.action)) {
+              throw new Error(`Unsupported action: ${JSON.stringify(parsed.action)}`);
+            }
+
+            const handle = td.validateUsername(parsed.user);
+            const normalizedUser = handle.platform ? `${handle.platform}:${handle.username}` : handle.username;
+            const defaultDays = td.parsePositiveInt(process.env.VOUCH_DEFAULT_DAYS, 14);
+            const maxDays = td.parsePositiveInt(process.env.VOUCH_MAX_DAYS, 365);
+
+            let detailsStr = "";
+            let commitTitle = "";
+            if (parsed.action === "vouch") {
+              const expires = parsed.permanent
+                ? null
+                : td.resolveExpiry(parsed.duration, { now: new Date(), defaultDays, maxDays });
+              detailsStr = td.buildDetails({
+                expires,
+                repo: parsed.orgWide ? null : context.repo.repo,
+                issue: parsed.issue,
+                once: !parsed.permanent && !parsed.keepAfterMerge,
+                by: actorLabel,
+                reason: parsed.reason,
+              });
+              commitTitle = expires
+                ? `chore(vouch): vouch @${handle.username} until ${expires}`
+                : `chore(vouch): vouch @${handle.username} (permanent)`;
+            } else if (parsed.action === "denounce") {
+              detailsStr = parsed.reason;
+              commitTitle = `chore(vouch): denounce @${handle.username}`;
+            } else {
+              commitTitle = `chore(vouch): unvouch @${handle.username}`;
+            }
+
+            const targetSlug = (process.env.VOUCH_REPO || "").trim() || `${context.repo.owner}/${context.repo.repo}`;
+            const { owner, repo } = td.splitRepoSlug(targetSlug);
+            const sameRepo = owner.toLowerCase() === context.repo.owner.toLowerCase() &&
+              repo.toLowerCase() === context.repo.repo.toLowerCase();
+            const defaultFile = sameRepo ? ".github/VOUCHED.td" : "VOUCHED.td";
+            const filePath = (process.env.VOUCH_FILE || "").trim() || defaultFile;
+
+            core.setOutput("should_run", "true");
+            core.setOutput("action", parsed.action);
+            core.setOutput("target_user", normalizedUser);
+            core.setOutput("target_login", handle.username);
+            core.setOutput("details", detailsStr);
+            core.setOutput("commit_title", commitTitle);
+            core.setOutput("reopen_pr", reopenPr);
+            core.setOutput("vouch_owner", owner);
+            core.setOutput("vouch_repo", repo);
+            core.setOutput("vouch_file", filePath);
+            core.setOutput("use_pr", process.env.VOUCH_USE_PR === "true" ? "true" : "false");
+
+      - name: Mint scoped App token (direct commit)
+        id: app_token_direct
+        if: steps.prepare.outputs.should_run == 'true' && steps.prepare.outputs.use_pr != 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.VOUCH_APP_ID }}
+          private-key: ${{ secrets.VOUCH_APP_PRIVATE_KEY }}
+          owner: ${{ steps.prepare.outputs.vouch_owner }}
+          repositories: ${{ steps.prepare.outputs.vouch_repo }}
+          permission-contents: write
+
+      - name: Mint scoped App token (PR mode)
+        id: app_token_pr
+        if: steps.prepare.outputs.should_run == 'true' && steps.prepare.outputs.use_pr == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.VOUCH_APP_ID }}
+          private-key: ${{ secrets.VOUCH_APP_PRIVATE_KEY }}
+          owner: ${{ steps.prepare.outputs.vouch_owner }}
+          repositories: ${{ steps.prepare.outputs.vouch_repo }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Update VOUCHED.td
+        id: apply
+        if: steps.prepare.outputs.should_run == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          ACTION: ${{ steps.prepare.outputs.action }}
+          TARGET_USER: ${{ steps.prepare.outputs.target_user }}
+          TARGET_LOGIN: ${{ steps.prepare.outputs.target_login }}
+          DETAILS: ${{ steps.prepare.outputs.details }}
+          COMMIT_TITLE: ${{ steps.prepare.outputs.commit_title }}
+          VOUCH_OWNER: ${{ steps.prepare.outputs.vouch_owner }}
+          VOUCH_REPO: ${{ steps.prepare.outputs.vouch_repo }}
+          VOUCH_FILE: ${{ steps.prepare.outputs.vouch_file }}
+          USE_PR: ${{ steps.prepare.outputs.use_pr }}
+        with:
+          github-token: ${{ steps.app_token_direct.outputs.token || steps.app_token_pr.outputs.token }}
+          script: |
+            const td = require("./.github/workflows/vouch/trustdown.js");
+
+            const owner = process.env.VOUCH_OWNER;
+            const repo = process.env.VOUCH_REPO;
+            const filePath = process.env.VOUCH_FILE;
+            const action = process.env.ACTION;
+            const targetUser = process.env.TARGET_USER;
+            const targetLogin = process.env.TARGET_LOGIN;
+            const details = process.env.DETAILS;
+            const commitTitle = process.env.COMMIT_TITLE;
+            const usePr = process.env.USE_PR === "true";
+
+            const sourceUrl = context.payload.comment?.html_url ||
+              `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const commitMessage = `${commitTitle}\n\nTriggered from ${sourceUrl}`;
+
+            async function loadCurrent() {
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path: filePath });
+                if (Array.isArray(data) || typeof data.content !== "string") {
+                  throw new Error(`Path ${filePath} is not a regular file.`);
+                }
+                return {
+                  sha: data.sha,
+                  text: Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8"),
+                };
+              } catch (err) {
+                if (err.status === 404) {
+                  return { sha: undefined, text: td.DEFAULT_HEADER };
+                }
+                throw err;
+              }
+            }
+
+            function computeNext(currentText) {
+              const records = td.parseTrustdown(currentText);
+              if (action === "vouch") {
+                return td.formatTrustdown(td.upsertVouch(records, targetUser, details));
+              }
+              if (action === "denounce") {
+                return td.formatTrustdown(td.upsertDenounce(records, targetUser, details));
+              }
+              const { records: kept, removed } = td.removeUser(records, targetUser);
+              if (!removed) {
+                return currentText;
+              }
+              return td.formatTrustdown(kept);
+            }
+
+            if (usePr) {
+              const { sha, text } = await loadCurrent();
+              const updated = computeNext(text);
+              if (updated === text) {
+                core.info("No change needed in VOUCHED.td.");
+                core.setOutput("changed", "false");
+                return;
+              }
+              const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
+              const baseBranch = repoInfo.default_branch;
+              const { data: refData } = await github.rest.git.getRef({
+                owner,
+                repo,
+                ref: `heads/${baseBranch}`,
+              });
+              const branch = `vouch/${targetLogin}-${Date.now()}`;
+              await github.rest.git.createRef({
+                owner,
+                repo,
+                ref: `refs/heads/${branch}`,
+                sha: refData.object.sha,
+              });
+              await github.rest.repos.createOrUpdateFileContents({
+                owner,
+                repo,
+                path: filePath,
+                message: commitMessage,
+                content: Buffer.from(updated, "utf8").toString("base64"),
+                sha,
+                branch,
+              });
+              const { data: pr } = await github.rest.pulls.create({
+                owner,
+                repo,
+                title: commitTitle,
+                head: branch,
+                base: baseBranch,
+                body: `Triggered from ${sourceUrl}.`,
+              });
+              core.info(`Opened vouch PR #${pr.number}.`);
+              core.setOutput("changed", "true");
+              return;
+            }
+
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+              const { sha, text } = await loadCurrent();
+              const updated = computeNext(text);
+              if (updated === text) {
+                core.info("No change needed in VOUCHED.td.");
+                core.setOutput("changed", "false");
+                return;
+              }
+              try {
+                await github.rest.repos.createOrUpdateFileContents({
+                  owner,
+                  repo,
+                  path: filePath,
+                  message: commitMessage,
+                  content: Buffer.from(updated, "utf8").toString("base64"),
+                  sha,
+                });
+                core.info(`Updated VOUCHED.td (${commitTitle}).`);
+                core.setOutput("changed", "true");
+                return;
+              } catch (err) {
+                if ((err.status === 409 || err.status === 422) && attempt < 3) {
+                  core.info(`File changed while saving (attempt ${attempt}); retrying.`);
+                  continue;
+                }
+                throw err;
+              }
+            }
+
+      - name: React to comment and reopen PR if needed
+        if: steps.prepare.outputs.should_run == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          ACTION: ${{ steps.prepare.outputs.action }}
+          TARGET_LOGIN: ${{ steps.prepare.outputs.target_login }}
+          REOPEN_PR: ${{ steps.prepare.outputs.reopen_pr }}
+          USE_PR: ${{ steps.prepare.outputs.use_pr }}
+        with:
+          script: |
+            if (context.eventName === "issue_comment") {
+              await github.rest.reactions.createForIssueComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: context.payload.comment.id,
+                content: "+1",
+              });
+            } else if (context.eventName === "discussion_comment") {
+              await github.graphql(
+                `mutation($subjectId: ID!) {
+                  addReaction(input: { subjectId: $subjectId, content: THUMBS_UP }) {
+                    reaction { content }
+                  }
+                }`,
+                { subjectId: context.payload.comment.node_id },
+              );
+            }
+
+            const prNum = Number(process.env.REOPEN_PR || "");
+            if (process.env.ACTION === "vouch" && process.env.USE_PR !== "true" && Number.isInteger(prNum) && prNum > 0) {
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNum,
+              });
+              if (pr.state === "closed" && !pr.merged) {
+                await github.rest.pulls.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: prNum,
+                  state: "open",
+                });
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNum,
+                  body: `@${process.env.TARGET_LOGIN} has been vouched and this PR has been reopened.`,
+                });
+              }
+            }

@@ -57,6 +57,7 @@ Code contributions
 ------------------
 
 .. important::
+    * Before opening a pull request as an outside contributor, chat through your change with maintainers on `Discord <https://discord.gg/litestar>`_, in an issue, or in `GitHub Discussions <https://github.com/litestar-org/litestar/discussions>`_ so a maintainer can add a temporary vouch for your GitHub account.
     * Documentation PRs are always welcome; it's often a very good entry point to get familiar with the project.
     * Bug fixes and small improvements are also a good way to get started. There is no shortage of small things that can be improved.
     * We're all humans (hopefully) and may forget about your particular PR. If you feel your PR has stalled, feel free to gently nudge us.
